@@ -621,9 +621,59 @@ rcx = context 对象
 
 ---
 
-## 11. 已废弃的命令与方案
+## 11. 着陆动画研究与限制
 
-### 11.1 无效的控制台命令 (零售版本)
+### 11.1 着陆动画触发点（未找到）
+
+`cpm_set` 触发的着陆流程包含:
+1. **加载画面** (`LoadingMenu`) — tile 生成期间显示, 由 C++ 层 `0x022C9300` 事件分发触发
+2. **着陆动画** — 飞船从太空下降的镜头, 在加载完成后播放
+3. **玩家出现在驾驶座上**
+
+着陆动画的触发点经过以下途径搜索均未找到:
+- 主着陆流程 `0x016BBDE0` (2309字节, 57个子调用) — 后编排器代码仅为事件分发, 无动画控制
+- 编排器 `0x017DEC70` — 纯 tile 生成 + swap
+- StarMapMenu sink `0x01689370` — 直接调编排器 + 事件分发
+- 事件分发 `0x022C9300` — 仅分发 LandingEvent, 由订阅者处理动画
+- Papyrus 脚本 (`OnShipLanding` 事件, `BELandingQuestScript`) — 仅响应状态变化, 不控制镜头
+- 外网搜索 — 所有请求均被网络封锁, 无法访问 mod 论坛
+
+**结论**: 着陆动画很可能由引擎渲染层的相机系统或 Scaleform SWF 控制, 不在 C++ hook 可拦截的路径上 [未验证]。
+
+### 11.2 两种降落方式
+
+星空中存在两种降落行为:
+
+| 方式 | 触发条件 | 表现 | tile 状态 |
+|------|---------|------|----------|
+| 降落到新地点 | 选择未探索的坐标点 | 完整着陆动画, 玩家在驾驶座上 | 需要新生成 |
+| 快速移动到已有降落点 | 选择已发现的坐标点 | 无动画, 玩家在飞船旁 | 已存在 |
+
+**关键差异**: 两种方式走不同的事件路径:
+- **新着陆点**: `StarMapMenu_SelectedLandingSite` → 编排器/主着陆流程 → tile 生成 → `Spaceship::LandingEvent` → 着陆动画 → 玩家在驾驶座
+- **已有降落点**: `PlayerFastTravel::Event` → `BGSPlanet::Manager::MoveToNode` → 直接放置玩家到地面, 无动画
+
+`BGSPlanet::Manager::MoveToNode` (RTTI ID: 794880) 可能是跳过动画的关键函数 — 它将玩家直接移动到行星表面的指定节点, 不经过编排器, 不触发着陆动画 [未验证]。
+
+**对 cpm_set 的影响**: `cpm_set` 每次降落到不同的自定义坐标, tile 需要新生成, 必然走 `StarMapMenu_SelectedLandingSite` 路径触发完整着陆动画。要跳过动画, 需要先确保 tile 已存在 (通过编排器生成), 然后调用 `PlayerFastTravel::Event` 或 `BGSPlanet::Manager::MoveToNode` 将玩家直接放置到坐标 [未验证]。
+
+**其他有关事件**:
+- `ShipHud_Land` — 从飞船驾驶舱触发的着陆 UI 事件
+- `ExtraForcedLandingMarker` (kForcedLandingMarker, 0xA0) — 标记强制着陆点的附加数据
+- `HighProcessData::FADE_STATE::kTeleportIn/Out` — 传送时的淡入/淡出状态
+
+### 11.3 本地存在的动画相关资源
+
+- `landinganimationreloadedplus.esm` (7KB) + `.ba2` (49KB) — 修改着陆动画的 mod, 包含 GLOB/QUST/MESG 等记录 [未解析]
+- `TestLandingPlatformAnimation.psc` — 测试脚本, 监听 `OnAnimationEvent`
+- `LandingZoneTriggerScript.psc` — 监听 `OnShipLanding` 事件
+- `sq_shiptechlanding_playerscript.psc` — 监听 `OnHomeShipSet`
+
+---
+
+## 12. 已废弃的命令与方案
+
+### 12.1 无效的控制台命令 (零售版本)
 
 以下命令在零售版本中无效, 是开发版本 stub:
 
@@ -635,7 +685,7 @@ rcx = context 对象
 | `settestplanetandbiome` | 无效果 |
 | `poc 0 0` | 导致崩溃 (无效 cell 坐标) |
 
-### 11.2 awpb 命令的限制
+### 12.2 awpb 命令的限制
 
 `awpb` (AddWorldSpaceToPlanetBiome, handler 0x00C7B880, 5参数: planet, worldspace, biome, lat, lon):
 - 只关联 overlay template 与 planet biome
@@ -643,7 +693,7 @@ rcx = context 对象
 - lat/lon 参数决定 biome lookup, 不是着陆位置
 - 不能用于边界穿越 tile 加载
 
-### 11.3 星图限制
+### 12.3 星图限制
 
 - Starfield 每次着陆只生成一个行星表面 tile (≈3km×3km)
 - 相邻 tile 在着陆触发前不存在
