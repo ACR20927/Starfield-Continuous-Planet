@@ -1,0 +1,10 @@
+{
+  "name": "customlanding",
+  "version": "1.0.0",
+  "dependencies": [
+    {
+      "name": "commonlibsf",
+      "default-features": false
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+build/
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.modmap
+*.ddi
+*.res
+*.manifest
+CMakeFiles/
+_deps/
+.vs/
+*.user
