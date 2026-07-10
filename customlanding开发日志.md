@@ -1,7 +1,7 @@
 # Custom Landing Mod — 技术参考框架
 
 > 本文档基于 Starfield.exe (v1.16.244.0) 反汇编验证和运行时游戏日志，按主题系统整理着陆系统的技术结构。
-> **最后修订**: 2026-07-10 (Session 9, 10) — 完成主着陆流程 hook + 坐标格式验证
+> **最后修订**: 2026-07-11 (Session 11) — 完成 12 个关键函数的完整反编译 (285KB/5640行), 修正了编排器签名等错误, 发现已有降落点的实际机制 (TileCacheLookup 决定路径而非 PlayerFastTravel)
 > 所有结论均已通过运行时日志验证，未验证的假设会明确标注 [未验证]。
 
 ---
@@ -38,23 +38,23 @@ r9d  = 标志 (32位, 传给监听器通知)
 0x01689434: E8 37 58 15 00     call 0x017DEC70           ; orchestrator
 ```
 
-### 1.2 内部流程 (13 步)
+### 1.2 内部流程 (13 步, 通过完整反编译验证)
 
-| 步骤 | RVA | 功能 |
-|------|-----|------|
-| 1 | 0x017E0490 | setup / lock |
-| 2 | 0x01A6BD50 | landing_manager method |
-| 3 | 0x028CCC40 | LISTENER_NOTIFY (第1次) |
-| 4 | 0x0050A840, 0x00517D60 | setup |
-| 5 | 0x02116840 x2 | landing_manager method |
-| 6 | 0x017DEC00 | helper |
-| 7 | **0x078B030** | **LAT/LON CORE** — 从 r8 位置数据计算 lat/lon (BuildLandData) |
-| 8 | 0x00B20C00, 0x00384600 | setup |
-| 9 | 0x00789850 | computation |
-| 10 | 0x028CCC40 x3 | LISTENER_NOTIFY (3次) |
-| 11 | **0x01A67830** | **SWAP** — 交换到 landing_manager+0xa08 |
-| 12 | 0x01A5F240 | cleanup |
-| 13 | 0x00384600 x3 | cleanup |
+| 步骤 | RVA | 调用 | 功能 |
+|------|-----|------|------|
+| 1 | 0x017DECA5 | `call 0x017E0490` | setup / lock |
+| 2 | 0x017DECB7 | `call 0x01A6BD50` | landing_manager method |
+| 3 | 0x017DECF4 | `call 0x028CCC40` | LISTENER_NOTIFY (第1次) |
+| 4 | 0x017DED1D, 0x017DED40 | `call 0x0050A840, 0x00517D60` | setup |
+| 5 | 0x017DED85 | `call 0x02116840` | landing_manager method |
+| 6 | 0x017DEDF9 | `call 0x017DEC00` | helper |
+| 7 | **0x017DEE5B** | **`call 0x078B030`** | **BuildLandData — r9=[rsp+0x50] (从 r8 拷贝)** |
+| 8 | 0x017DEE6B, 0x017DEE7A | `call 0x003C6980, 0x00B20C00` | setup |
+| 9 | 0x017DEF9B | `call 0x00789850` | computation |
+| 10 | 0x017DF07A, 0x017DF0DE, 0x017DF131 | `call 0x028CCC40 x3` | LISTENER_NOTIFY (3次) |
+| 11 | **0x017DF168** | **`call 0x01A67830`** | **SWAP — [rsp+0x50] → landing_manager+0xa08** |
+| 12 | 0x017DF174 | `call 0x01A5F240` | cleanup |
+| 13 | 0x017DF1BB, 0x017DF1D7, 0x017DF1E8 | `call 0x00384600 x3` | cleanup |
 
 orchestrator hook 在第 7 步 (LAT/LON CORE) 之前替换 r8, 理论上有效。但实际方案改为在更高层级 hook。
 
@@ -343,11 +343,38 @@ pos[1] = target_lat_deg * DEG_TO_RAD;  // [rcx+0x12a8] 纬度
 
 这个 `× π/180` 是将用户输入的"度"转换为游戏坐标系的**缩放因子**。原始值 (如 New Atlantis: 44.709901, 30.476723) 是游戏坐标系单位。
 
-### 5.4 第二层兜底 (Orchestrator Hook)
+### 5.4 第二层拦截 (Orchestrator Hook) — 已启用
 
-Orchestrator hook (0x017DEC70) 保留但不做修改 — 仅用于日志/调试。如果未来需要覆盖直接着陆路径 (0x017C6880), 启用此 hook 即可拦截 Branch B。
+Orchestrator hook (0x017DEC70) 已启用，用于拦截直接着陆路径 (0x017C6880) 的 orchestrator 调用。
 
-### 5.5 Branch B 覆盖分析
+**工作原理**: 当通过 `cpm_go` 直接调用 0x017C6880 时，主着陆流程 hook (0x016BBDE0) 不会触发（0x017C6880 不经过主着陆流程）。orchestrator hook 在此拦截 r8 参数（16字节 lon/lat doubles），替换为自定义坐标。
+
+**签名** (通过完整反编译验证):
+```cpp
+using OrchestratorFn = void* (*)(void* rcx, uint32_t edx, void* r8, uint32_t r9d);
+```
+签名只有 4 个寄存器参数 (rcx, edx, r8, r9d)，**没有栈参数**。此前文档所述的 6 参数签名是错误的 [已修正]。
+
+**双重 hook 安全性**: 当通过星图正常降落时，主着陆流程 hook 先修改 [rcx+0x12a8]，数据拷贝到栈上传给 orchestrator 的 r8，orchestrator hook 再次替换 r8（幂等操作，值相同）。
+
+### 5.5 TriggerLanding 工作线程方案（v2 修复死锁）
+
+**根因**: 0x017C6880 内部有两个无条件 spin-wait 循环（RVA 0x017C6A30, 0x017C6B10），在 Branch A/B 判断**之前**排空任务队列。使用纯 `pause` 忙等，无 Sleep/Yield/超时。从主线程（控制台命令）调用时，主线程被 spin-wait 阻塞 → 无法处理异步任务 → 任务状态永远保持 1 → **死锁**。
+
+**0x017C6880 关键结构**:
+- 两个 spin-wait 循环在 Branch A/B 之前执行（无条件）
+- Branch A/B 判断点: RVA 0x017C6B8F (`body_index != 0` → Branch A 调用 orchestrator)
+- Orchestrator 调用: RVA 0x017C6BCA
+- SWAP 调用: RVA 0x017C6CCE
+- 无静态调用者——仅通过运行时任务调度系统调用
+
+**解决方案**: 从独立工作线程调用 0x017C6880，主线程保持空闲处理任务队列：
+- `TriggerLanding()` 使用 `CreateThread()` 创建工作线程
+- 工作线程用 `__try/__except` SEH 保护，防止访问违规崩溃进程
+- 重入保护: `g_landing_in_progress` 原子标志防止并发调用
+- 工作线程完成后自动清除标志
+
+### 5.6 Branch B 覆盖分析
 
 当前主着陆流程 hook 只覆盖 `0x016BBDE0` 路径。直接着陆路径 `0x017C6880` 的 Branch B:
 - 绕过 orchestrator
@@ -427,8 +454,9 @@ Orchestrator hook (0x017DEC70) 保留但不做修改 — 仅用于日志/调试�
 ### 7.1 已实现且已验证
 
 - ✅ **主着陆流程 hook (0x016BBDE0)** — 在 context 对象 `[rcx+0x12a8]` 层修改坐标，覆盖 tile 生成 + 着陆传送
-- ✅ **Orchestrator hook 兜底保留** — 当前禁用，仅用于日志
-- ✅ **控制台命令系统**: `cpm_set`, `cpm_on`, `cpm_off`, `cpm_status`
+- ✅ **Orchestrator hook (0x017DEC70)** — 已启用，拦截 r8 位置数据，支持 `cpm_go` 自动触发降落
+- ✅ **直接着陆路径调用 (0x017C6880)** — 无参数函数，从全局状态获取数据，`cpm_go` 直接调用触发完整降落流程
+- ✅ **控制台命令系统**: `cpm_set`, `cpm_go`, `cpm_on`, `cpm_off`, `cpm_status`
 - ✅ **Path B 调用路径验证**: `compile==0`, `ReturnAddress=0x0C8C568`
 - ✅ **ScriptData 格式**: `numParams=2`, `float[+7/+12]`
 - ✅ **坐标系统验证**: `[rcx+0x12a8]` 格式为 `[lon, lat]`, 写入时需 `× π/180`
@@ -471,8 +499,9 @@ MainFlowHook: ctx[0x12a8] -> (lon=40×π/180=0.698, lat=130×π/180=2.269)
 
 | 名称 | RVA | 说明 |
 |------|-----|------|
-| **主着陆流程** | **0x016BBDE0** | **当前 hook 点** |
-| Landing Orchestrator | 0x017DEC70 | 兜底 hook (已禁用) |
+| **主着陆流程** | **0x016BBDE0** | **hook 点 (星图降落路径)** |
+| **直接着陆路径** | **0x017C6880** | **cpm_go 调用目标 (无参数)** |
+| Landing Orchestrator | 0x017DEC70 | hook 点 (拦截 r8 位置数据) |
 | Swap Function | 0x01A67830 | 原子交换 0x96 字节 |
 | Direct Landing Path | 0x017C6880 | Branch B 绕过 |
 | Hook Call Site (废弃) | 0x017DF168 | 已被 SFSE 改写, 不可用 |
@@ -543,7 +572,7 @@ copy build\Release\customlanding.dll Data\SFSE\Plugins\
 | 命令 | 功能 | 示例 |
 |------|------|------|
 | `cpm_set <lat> <lon>` | 设置目标经纬度 (度) 并启用 | `cpm_set 40 130` |
-
+| `cpm_go <lat> <lon>` | 设置坐标并立即触发降落 | `cpm_go 40 130` |
 | `cpm_on` | 启用覆盖 | |
 | `cpm_off` | 禁用覆盖 | |
 | `cpm_status` | 显示当前状态 (经纬度, 调用次数) | |
@@ -663,6 +692,25 @@ rcx = context 对象
 - `BGSPlanet::Manager::ShiftToTask` — REL::ID(380698)
 
 **FastTravel Handler 追踪失败**: 通过 RTTI 找到了 `BSTEventSink<PlayerFastTravel::Event>` 的 TypeDescriptor (RVA `0x05B7B038`) 和 3 个 Complete Object Locator，但这些 COL 没有对应的 vtable 引用，说明该 sink 的 `ProcessEvent` 实现是运行时动态生成的，不在静态二进制中。无法通过静态反汇编定位 FastTravel 处理函数 [已验证]。
+
+**实际"已有降落点"机制**: StarMapMenu sink (0x01689370) 反汇编显示，TileCacheLookup (0x00AD30A0) 在编排器之后被调用：
+```
+0x01689536: call TileCacheLookup   ← 查 tile 缓存
+0x0168953B: test rax, rax
+0x0168953E: je 跳过                ← 未命中 → 正常路径
+0x01689540: mov rdi, [rax]        ← 缓存命中 → 取缓存数据
+...
+0x0168957C: mov rax, [rdi+0x2b0]  ← 检查缓存 tile 数据
+0x01689583: test rax, rax
+0x01689586: je 0x01689593          ← 无数据 → 正常路径
+0x01689588: mov edi, [rax+0x28]
+0x0168958B: test edi, edi
+0x0168958D: jne → 0x0168966D      ← 有标志 → 跳转到"已探索"路径
+```
+
+"已探索"路径 (0x0168966D) 使用不同事件源调用 `0x022C9300` 事件分发，该事件源上没有着陆动画订阅者 [未验证]。
+
+**这与日志 §11.2 中"已有降落点走 PlayerFastTravel::Event"的说法矛盾**。目前的反汇编证据指向 TileCacheLookup 结果控制路径，而非 PlayerFastTravel 事件。后者缺乏任何可验证的代码路径 [需运行时验证]。
 
 **其他有关事件**:
 - `ShipHud_Land` — 从飞船驾驶舱触发的着陆 UI 事件

@@ -8,7 +8,6 @@
 #include "SFSE/API.h"
 #include "SFSE/Logger.h"
 
-
 namespace CustomLanding
 {
     static LandingState g_state;
@@ -49,7 +48,8 @@ namespace CustomLanding
             g_state.override_count.fetch_add(1, std::memory_order_relaxed);
 
             SFSE::log::info("[CustomLanding] MainFlowHook #{}: ctx[0x12a8] -> {:.6f},{:.6f}",
-                g_state.call_count.load(), pos[0], pos[1]);
+                g_state.call_count.load(),
+                pos[0], pos[1]);
         }
 
         return g_orig_landing(rcx);
