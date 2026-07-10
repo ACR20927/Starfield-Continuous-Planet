@@ -661,7 +661,8 @@ rcx = context 对象
 - `PlayerFastTravel::Event::GetEventSource` — REL::ID(153668), 触发快速旅行事件
 - `BGSPlanet::Manager::MoveToNode` — REL::ID(380696), 直接移动玩家到行星表面节点
 - `BGSPlanet::Manager::ShiftToTask` — REL::ID(380698)
-- 这些函数的实际 RVA 需要版本数据库 (`versionlib-1-16-244-0.bin`) 才能解析, 当前不可用 [未验证]
+
+**FastTravel Handler 追踪失败**: 通过 RTTI 找到了 `BSTEventSink<PlayerFastTravel::Event>` 的 TypeDescriptor (RVA `0x05B7B038`) 和 3 个 Complete Object Locator，但这些 COL 没有对应的 vtable 引用，说明该 sink 的 `ProcessEvent` 实现是运行时动态生成的，不在静态二进制中。无法通过静态反汇编定位 FastTravel 处理函数 [已验证]。
 
 **其他有关事件**:
 - `ShipHud_Land` — 从飞船驾驶舱触发的着陆 UI 事件
