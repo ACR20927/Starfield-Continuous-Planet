@@ -131,10 +131,10 @@ namespace CustomLanding
 		};
 
 		const CmdDef cmds[] = {
-			{ "cpm_set",    "Set custom landing lat/lon. Usage: cpm_set <lat> <lon>", CpmSet_Handler    },
+		{ "cpm_set",    "Set custom landing lat/lon. Usage: cpm_set <lat> <lon>", CpmSet_Handler    },
 			{ "cpm_on",     "Enable custom landing override",                                    CpmOn_Handler     },
-			{ "cpm_off",	   "Disable custom landing override",                                   CpmOff_Handler    },
-			{ "cpm_status", "Show custom landing status",                                        CpmStatus_Handler },
+			{ "cpm_off",     "Disable custom landing override",                                   CpmOff_Handler    },
+			{ "cpm_status",  "Show custom landing status",                                        CpmStatus_Handler },
 		};
 
 		auto* commands = reinterpret_cast<RE::SCRIPT_FUNCTION*>(

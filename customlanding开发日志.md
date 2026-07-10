@@ -439,9 +439,9 @@ Orchestrator hook (0x017DEC70) 保留但不做修改 — 仅用于日志/调试�
 
 | 项目 | 说明 | 状态 |
 |------|------|------|
+| `cpm_explore` 飞船传送 | 着陆后飞船送回原始坐标, 需要 lat/lon→世界坐标转换 | 🔲 |
 | Branch B 覆盖 | 直接着陆路径绕过当前 hook, 需启用 orchestrator hook 或 swap hook | 🔲 |
 | 坐标单位精确含义 | `×π/180` 是缩放因子, 但原始坐标 (44.7, 30.5) 的实际含义未完全确定 | 🔲 |
-| 飞船/玩家分离 | 着陆后单独传送玩家到新 tile, 飞船留在原位置 | 🔲 |
 | CreateNewTile 缓存分支 | 是否有时跳过 PlanetWorldCreator | 🔲 |
 | global1/global2 常量值 | 复合键计算中的两个全局常量 | 🔲 |
 | r15+0x30 派生关系 | 坐标系统指针是否由入口 r8 派生 | 🔲 |
@@ -543,9 +543,12 @@ copy build\Release\customlanding.dll Data\SFSE\Plugins\
 | 命令 | 功能 | 示例 |
 |------|------|------|
 | `cpm_set <lat> <lon>` | 设置目标经纬度 (度) 并启用 | `cpm_set 40 130` |
+
 | `cpm_on` | 启用覆盖 | |
 | `cpm_off` | 禁用覆盖 | |
 | `cpm_status` | 显示当前状态 (经纬度, 调用次数) | |
+
+
 
 ### 9.5 版本管理
 

@@ -1,0 +1,663 @@
+# Custom Landing Mod — 技术参考框架
+
+> 本文档基于 Starfield.exe (v1.16.244.0) 反汇编验证和运行时游戏日志，按主题系统整理着陆系统的技术结构。
+> **最后修订**: 2026-07-10 (Session 9, 10) — 完成主着陆流程 hook + 坐标格式验证
+> 所有结论均已通过运行时日志验证，未验证的假设会明确标注 [未验证]。
+
+---
+
+## 1. 着陆编排器 (Orchestrator)
+
+### 1.1 函数签名
+
+| 字段 | 值 |
+|------|-----|
+| RVA | 0x017DEC70 |
+| 大小 | 1438 字节, 361 条指令 |
+| 序言 | `48 89 5C 24 10` (mov [rsp+0x10], rbx, 5 字节) |
+| 功能 | 队列化着陆参数到 landing manager |
+
+**参数布局** (已通过反汇编验证):
+
+```
+rcx  = 输出缓冲指针 (调用者分配)
+edx  = landing_target_id (PNDT Planet Form ID, 32位)
+r8   = 位置数据指针 (16字节, 两个 double) — **当前版本不再从这级 hook**
+r9d  = 标志 (32位, 传给监听器通知)
+```
+
+**关键反汇编证据** (调用点 0x01689400-0x01689434, 调用者 0x01689370):
+
+```asm
+0x01689400: C5 FB 10 4B 40     vmovsd xmm1, [rbx+0x40]
+0x01689405: C5 FB 10 43 48     vmovsd xmm0, [rbx+0x48]
+0x0168940A: C5 FB 11 45 80     vmovsd [rbp-0x80], xmm0   ; [rbp-0x80] = [rbx+0x48]
+0x0168940F: C5 FB 11 4D 88     vmovsd [rbp-0x78], xmm1   ; [rbp-0x78] = [rbx+0x40]
+0x0168942A: 4C 8D 45 80        lea r8, [rbp-0x80]        ; r8 = &struct
+0x0168942E: 8B 96 90 0C 00 00  mov edx, [rsi+0xC90]      ; edx = landing_target_id
+0x01689434: E8 37 58 15 00     call 0x017DEC70           ; orchestrator
+```
+
+### 1.2 内部流程 (13 步)
+
+| 步骤 | RVA | 功能 |
+|------|-----|------|
+| 1 | 0x017E0490 | setup / lock |
+| 2 | 0x01A6BD50 | landing_manager method |
+| 3 | 0x028CCC40 | LISTENER_NOTIFY (第1次) |
+| 4 | 0x0050A840, 0x00517D60 | setup |
+| 5 | 0x02116840 x2 | landing_manager method |
+| 6 | 0x017DEC00 | helper |
+| 7 | **0x078B030** | **LAT/LON CORE** — 从 r8 位置数据计算 lat/lon (BuildLandData) |
+| 8 | 0x00B20C00, 0x00384600 | setup |
+| 9 | 0x00789850 | computation |
+| 10 | 0x028CCC40 x3 | LISTENER_NOTIFY (3次) |
+| 11 | **0x01A67830** | **SWAP** — 交换到 landing_manager+0xa08 |
+| 12 | 0x01A5F240 | cleanup |
+| 13 | 0x00384600 x3 | cleanup |
+
+orchestrator hook 在第 7 步 (LAT/LON CORE) 之前替换 r8, 理论上有效。但实际方案改为在更高层级 hook。
+
+### 1.3 直接调用者 (7 个)
+
+通过 E8 rel32 调用指令搜索找到:
+
+| # | 调用点 | 函数起点 | 功能 | 大小 |
+|---|-------|---------|------|------|
+| 1 | 0x00C68FD9 | 0x00C68B60 | 着陆参数设置 | 2456字节, 42个调用 |
+| 2 | 0x00C7BEE1 | 0x00C7BBE0 | awpb handler 内部 | 154字节 |
+| 3 | 0x0155ED0A | 0x0155EC60 | 循环处理 (x2 调用) | - |
+| 4 | 0x0155EE45 | 0x0155EC60 | 同上 | - |
+| 5 | 0x01689434 | 0x01689370 | StarMapMenu 数据模型着陆点处理 | 1935字节, 33个调用 |
+| 6 | 0x016BC5A6 | **0x016BBDE0** | **主着陆流程** | 2309字节, 57个调用 |
+| 7 | 0x017C6BCA | 0x017C6880 | 直接着陆路径 | 1194字节, 14个调用 |
+
+**awpb handler (0x00C7B880)** 有 0 个直接调用者 — 通过间接/虚函数调用。
+
+### 1.4 直接着陆路径的 Branch A/B
+
+`0x017C6880` (直接着陆路径) 有两分支结构:
+
+```
+0x017C6880 (1194字节)
+├── Branch A (有行星索引):
+│   ├── 0x017C6BCA: call ORCH (0x017DEC70)
+│   └── 0x017C6BDx: call 0x01897ED0 (POST_ORCH_TRIGGER)
+│
+└── Branch B (无行星索引, body_index==0):
+    ├── 手动构建 swap struct (默认值 → 坐标系统数据覆盖)
+    ├── 0x017C6CCE: call SWAP (0x01A67830)  ← 直接交换, 绕过 orchestrator
+    └── 使用 landing_manager+0xa08
+```
+
+**验证**: Branch B 判断条件为 `test ebx, ebx` (ebx = [landing_manager+0x80], body_index)
+- body_index == 0 → Branch B (无数据路径)
+- body_index != 0 → Branch A (正常路径)
+
+**注意**: 当前主着陆流程 hook (0x016BBDE0) 不覆盖直接着陆路径 (0x017C6880)。若游戏通过直接着陆路径执行着陆，hook 不会触发。已预留 orchestrator hook 作为兜底。
+
+---
+
+## 2. 位置数据与 Swap 函数
+
+### 2.1 r8 位置数据格式 [已验证]
+
+r8 指向 16 字节位置数据 (两个 double)。
+
+通过运行时验证确认 **顺序为 [lon, lat]**:
+- `r8[0]` (偏移 +0x00) = **经度** (弧度表示, 详见 §12.4)
+- `r8[8]` (偏移 +0x08) = **纬度** (弧度表示)
+
+### 2.2 Swap 函数 (0x01A67830)
+
+| 字段 | 值 |
+|------|-----|
+| RVA | 0x01A67830 |
+| 大小 | 752 字节 |
+| 序言 | `48 89 5C 24 08` (mov [rsp+8], rbx, 5 字节) |
+| 功能 | 原子交换 0x96 字节着陆参数到 landing_manager+0xa08 |
+
+### 2.3 Swap 结构字段 (0x96 字节)
+
+| 偏移 | 类型 | 字段 |
+|------|------|------|
+| +0x00 | double | 经度 (弧度) |
+| +0x08 | double | 纬度 (弧度) |
+| +0x28 | double | lat_metadata |
+| +0x30 | dword | lat_type |
+| +0x34 | double | lon_metadata |
+| +0x3c | dword | lon_type |
+
+**已验证**: 只覆盖 +0x28/+0x34 (metadata) 不改变实际着陆位置; 必须修改 +0x00/+0x08 (位置数据)。
+
+### 2.4 Landing Manager
+
+| 字段 | 值 |
+|------|-----|
+| 全局对象 RVA | 0x05F43230 |
+| 队列参数偏移 | +0xa08 (swap 目标) |
+| 其他偏移 | +0x80 (传给 POST_ORCH_TRIGGER) |
+
+---
+
+## 3. Tile 生成链
+
+### 3.1 调用链概览 (已通过反汇编 + 交叉引用验证)
+
+```
+Orchestrator (0x017DEC70) step 7  [call site 0x017DEE5B, 在 orchestrator 1438字节范围内]
+    └── BuildLandData (0x078B030)  [4个直接调用者, 见下表]
+         └── GenerateTileData (0x00789CE0)  [2个调用者: 自递归 + BuildLandData]
+              ├── CreateNewTile (0x0078A120)  [2个调用者, 都在 GenerateTileData 内]
+              │    └── PlanetWorldCreator (0x007B6360)
+              └── TileBuildHelper (0x0078A5B0)  [2个调用者, 都在 GenerateTileData 内]
+                   ├── PlanetWorldCreator (0x007B6360)  ← 第一个操作
+                   └── BuildLandData (0x078B030)  ← 递归回 BuildLandData!
+```
+
+**重要发现**: BuildLandData 是递归的! 调用链形成循环:
+`BuildLandData → GenerateTileData → TileBuildHelper(0x0078A5B0) → BuildLandData`
+
+这说明 tile 生成是递归的 — 可能是处理子区域或 LOD 层级。
+
+(验证方法、BuildLandData 调用者表等详见 Session 1-8 原日志)
+
+### 3.2 BuildLandData (0x078B030)
+
+| 字段 | 值 |
+|------|-----|
+| 大小 | 2906 字节, 679 条指令, 38 个调用 |
+| 功能 | tile 数据构建主入口, 协调所有 tile 数据生成 |
+| 调用者 | 4 个直接调用者 (见 3.1) |
+
+**签名** (已验证):
+
+```
+rcx  = global_ptr
+rdx  = output_buf
+r8d  = landing_target_id (PNDT Planet Form ID)
+r9   = latlon_struct_ptr (16字节位置数据)
+```
+
+(详细结构分析、复合键构造、TileCacheLookup 等详见 Session 1-8 原日志)
+
+### 3.3 landing_target_id
+
+**本质**: PNDT (Planet) Form ID (form type 0xBA=186)
+
+- 不是坐标派生的 ID
+- 不是 POI ID
+- POI 数组元素 +0x48 存储的是 Planet Form ID 引用 (POI 所在行星)
+
+**数据流链**:
+
+```
+POI array +0x48
+    → [rcx+0x6e8]
+        → [rdi+0xa14]
+            → [rsi+0x6f0]
+                → [rsi+0xc90]  ← orchestrator 在此读取 edx
+```
+
+**赋值点**: 0x01680A6B (`mov [rsi+0xc90], r15d`, 源 `[r15+0x6f0]`) — 在 starmap/POI 选择流程中, orchestrator 执行之前。
+
+**landing_target_id=0** 是有效值, 表示 "无 POI / 默认" (当 POI 元素标志 `[+0x64]==1` 时)。
+
+---
+
+## 4. 控制台命令系统
+
+### 4.1 命令表
+
+| 字段 | 值 |
+|------|-----|
+| RVA | 0x05EB1050 |
+| 条目数 | 584 (0x248+1) |
+| stride | 0x58 字节 |
+
+### 4.2 SCRIPT_FUNCTION 结构 (0x58 字节)
+
+| 偏移 | 类型 | 字段 |
+|------|------|------|
+| +0x22 | uint16 | numParams |
+| +0x28 | ptr | params (指向 SCRIPT_PARAMETER 数组, 可为 NULL) |
+| +0x30 | ptr | executeFunction |
+| +0x38 | ptr | compileFunction |
+
+### 4.3 SCRIPT_PARAMETER 结构 (0x10 字节)
+
+| 偏移 | 类型 | 字段 |
+|------|------|------|
+| +0x00 | char* | paramName |
+| +0x08 | uint32 | paramType (0=string, 1=int, 2=float) |
+| +0x0C | uint32 | optional |
+
+### 4.4 executeFunction 双调用路径
+
+**Dispatch 函数**: 0x0C8BD7D
+- `r12 = [rdx+0x58]` = ScriptData (→ a_args)
+- `rbx = rdx` = a_script
+- `rsi = r9` = a_obj1
+- `rdi = rcx` = context
+
+**路径选择** (dispatch 0x0C8C531): 由 `compileFunction` 低字节决定。
+
+| 路径 | 条件 | 调用约定 | ReturnAddress | 状态 |
+|------|------|---------|--------------|------|
+| **Path A** | compile != 0 | 仅 rcx=&struct[rbp-0x50], handler 读垃圾 rdx/r8/r9 | 0x0C8C53E | 不可用 |
+| **Path B** | compile == 0 | 标准 x64 8参数, 匹配 handler 签名 | 0x0C8C568 | **已验证** |
+
+### 4.5 命令查找函数 (0x0C16380)
+
+- opcode = 0x100 + slot_index
+- 使用命令表 @ 0x5EB1050
+- 584 条目 (0x248+1), stride 0x58 字节
+
+### 4.6 注册新命令 (当前实现)
+
+**slot 选择条件** (已验证):
+- `used[i] == false`
+- `functionName` 非空
+- `executeFunction` 非空
+- `compileFunction == nullptr` (确保 Path B)
+- `numParams == 2`
+
+**注册时** (已验证):
+- 保留原 `compileFunction` (必须为 0/null 才能走 Path B)
+- 设置 `cmd.params = cpm_set_params` (SCRIPT_PARAMETER 数组, type=2=float)
+- 设置 `cmd.numParams = 2`
+- 设置 `cmd.executeFunction = CpmSet_Handler`
+
+### 4.7 ScriptData 格式 (已验证)
+
+通过运行时诊断 dump 确认 `a_args` 在 `cpm_set 40 130` 时的格式:
+
+```
+a_args[0:16] = 03 01 0C 00 02 00 7A 00 00 20 42 7A 00 00 02 43
+
+[0-1]  opcode (uint16): 0x0103 (slot 3)
+[2-3]  length (uint16): 0x000C = 12
+[4-5]  numParams (uint16): 0x0002 = 2
+[6]    type/info byte: 0x7A
+[7-10] 第一个 float: 00 00 20 42 = 40.0f (纬度)
+[11]   padding/separator: 0x7A
+[12-15] 第二个 float: 00 00 02 43 = 130.0f (经度)
+```
+
+**解析代码**:
+```cpp
+const auto* raw = reinterpret_cast<const uint8_t*>(a_args);
+lat_deg = *reinterpret_cast<const float*>(raw + 7);
+lon_deg = *reinterpret_cast<const float*>(raw + 12);
+```
+
+---
+
+## 5. Hook 实现 (当前方案)
+
+### 5.1 策略对比
+
+| 方案 | Hook 点 | 优点 | 缺点 | 状态 |
+|------|---------|------|------|------|
+| A: Python Mod | swap call site 0x017DF168 | 改动最小 | SFSE 已占用该位置 | 不可行 |
+| B1: swap hook | swap 入口 0x01A67830 | 叶子函数 | tile 在 swap 之前创建 | 已废弃 |
+| B2: orchestrator hook | orchestrator 0x017DEC70 | 在 lat/lon core 之前 | Branch B 绕过, 层级不够高 | 兜底保留 |
+| **B3: 主着陆流程 hook** | **0x016BBDE0** | **最高层级, 覆盖 tile + 着陆** | 暂无 | **当前方案** |
+
+### 5.2 当前实现 (Main Landing Flow Hook)
+
+**Hook 函数**: `HookLandingFlow(rcx)`
+- `rcx` = context 对象指针
+- 在 context 对象中直接修改 `[rcx+0x12a8]` (16字节位置数据)
+- 将位置数据改为自定义经纬度 (弧度缩放值)
+- 原始函数后续所有处理 (包括 tile 生成、swap、着陆传送) 都使用修改后的坐标
+
+**Trampoline 布局**:
+
+```
+内存布局:
+  fn entry (0x016BBDE0):
+    原始: 40 55 53 56 57           (push rbp; push rbx; push rsi; push rdi)
+    hook: E9 rel32 (5字节JMP)  →  HookLandingFlow
+
+  trampoline (手动, 32字节):
+    偏移 0-4:   复制原始 5 字节序言 (40 55 53 56 57)
+    偏移 5-10:  FF 25 00 00 00 00  (jmp qword [rip+0])
+    偏移 11-18: fn+5 的绝对地址
+```
+
+**Hook 流程**:
+1. `SFSE::AllocTrampoline(8192)` — 请求 trampoline 空间
+2. `trampoline.allocate(64)` — 分配两份 32 字节
+3. 两份 trampoline (主着陆流程 + orchestrator 兜底)
+4. `trampoline.write_branch<5>(fn_addr, hook_addr)` — 安装 hook
+
+### 5.3 位置数据写入
+
+```cpp
+// 当前实现 (已验证):
+constexpr double DEG_TO_RAD = PI / 180.0;
+pos[0] = target_lon_deg * DEG_TO_RAD;  // [rcx+0x12a8] 经度
+pos[1] = target_lat_deg * DEG_TO_RAD;  // [rcx+0x12a8] 纬度
+```
+
+这个 `× π/180` 是将用户输入的"度"转换为游戏坐标系的**缩放因子**。原始值 (如 New Atlantis: 44.709901, 30.476723) 是游戏坐标系单位。
+
+### 5.4 第二层兜底 (Orchestrator Hook)
+
+Orchestrator hook (0x017DEC70) 保留但不做修改 — 仅用于日志/调试。如果未来需要覆盖直接着陆路径 (0x017C6880), 启用此 hook 即可拦截 Branch B。
+
+### 5.5 Branch B 覆盖分析
+
+当前主着陆流程 hook 只覆盖 `0x016BBDE0` 路径。直接着陆路径 `0x017C6880` 的 Branch B:
+- 绕过 orchestrator
+- 不走主着陆流程
+- **当前不被 hook 覆盖**
+
+若钓鱼出现的此路径着陆, 需启用 orchestrator hook (覆盖 Branch A) 或额外 hook swap (覆盖 Branch B)。
+
+---
+
+## 6. 事件系统
+
+### 6.1 UI 层事件源
+
+| 函数 RVA | 字符串引用 | 功能 |
+|---------|-----------|------|
+| 0x0168D370 | `StarMapMenu_SelectedLandingSite` | BSTGlobalEvent 事件源 (459字节, 8个调用) |
+| 0x0168DD70 | `StarMapMenu_LandingInputInProgress` | BSTGlobalEvent 事件源 (459字节, 8个调用) |
+
+这些是事件源 (event source), 不是处理函数。它们调用:
+- `0x028CBA80` — 注册事件名
+- `0x0038C8E0` — 获取事件源管理器
+- `0x002D2640` — 派发事件到订阅者
+
+### 6.2 LISTENER_NOTIFY (0x028CCC40)
+
+| 字段 | 值 |
+|------|-----|
+| 大小 | 157 字节 |
+| 功能 | 纯事件分发器 |
+| 机制 | 遍历 `[rcx+0x50]` 数组, 调用虚方法 `[rax+0x10]` |
+
+**不是 tile 创建函数** — 只遍历 manager 的 listener 数组, 调用 data object 的虚方法。但 tile 创建可能在 listener 通知期间发生 (在 swap 之前), 使 swap hook 无效。
+
+### 6.3 POST_ORCH_TRIGGER (0x01897ED0)
+
+| 字段 | 值 |
+|------|-----|
+| 大小 | 434 字节 |
+| 调用数 | 4 个 |
+| 位置 | awpb 和 direct landing 两条路径中, orchestrator 之后调用 |
+
+**内部调用**:
+- `0x00D681E0` (edx = landing_manager+0x80) → `0x00D683E0` (相机/天气/边界更新, **非 tile 生成**)
+- 虚方法 `[rax+0x248]` 和 `[rax+0x2e8]`
+
+### 6.4 完整事件链
+
+```
+玩家操作: 星图选点 → 按 X 降落
+       │
+       ▼
+1. UI 层 (BSTGlobalEvent 事件源):
+   0x0168D370 (StarMapMenu_SelectedLandingSite) ──派发事件──┐
+   0x0168DD70 (StarMapMenu_LandingInputInProgress) ────────┤
+                                                             │
+       ▼ ←─────────────────────────────────────────────────┘
+2. 事件接收者 (sink):
+   0x01689370 — StarMapMenu 数据模型着陆点处理
+       │
+       ▼
+3. 着陆流程:
+   ├── 0x016BBDE0 (主着陆流程, 2309字节) ← **HOOK 点**
+   │   ├── 0x023FF640 (BOUNDARY_HELPER)
+   │   ├── 0x028CCC40 (LISTENER_NOTIFY)
+   │   └── 0x017DEC70 (ORCH)
+   │
+   └── 0x017C6880 (直接着陆路径, 1194字节)
+       ├── Branch A: ORCH → POST_ORCH_TRIGGER
+       └── Branch B: 手动 swap (绕过 ORCH)
+```
+
+---
+
+## 7. 当前状态与已验证结论
+
+### 7.1 已实现且已验证
+
+- ✅ **主着陆流程 hook (0x016BBDE0)** — 在 context 对象 `[rcx+0x12a8]` 层修改坐标，覆盖 tile 生成 + 着陆传送
+- ✅ **Orchestrator hook 兜底保留** — 当前禁用，仅用于日志
+- ✅ **控制台命令系统**: `cpm_set`, `cpm_on`, `cpm_off`, `cpm_status`
+- ✅ **Path B 调用路径验证**: `compile==0`, `ReturnAddress=0x0C8C568`
+- ✅ **ScriptData 格式**: `numParams=2`, `float[+7/+12]`
+- ✅ **坐标系统验证**: `[rcx+0x12a8]` 格式为 `[lon, lat]`, 写入时需 `× π/180`
+- ✅ **着陆位置修改**: 自定义经纬度降落正常工作
+- ✅ **BOUNDARY_HELPER / 主着陆流程** 反汇编完成
+
+### 7.2 待实现/待验证
+
+| 项目 | 说明 | 状态 |
+|------|------|------|
+| `cpm_explore` 飞船传送 | 着陆后飞船送回原始坐标, 需要 lat/lon→世界坐标转换 | 🔲 |
+| Branch B 覆盖 | 直接着陆路径绕过当前 hook, 需启用 orchestrator hook 或 swap hook | 🔲 |
+| 坐标单位精确含义 | `×π/180` 是缩放因子, 但原始坐标 (44.7, 30.5) 的实际含义未完全确定 | 🔲 |
+| CreateNewTile 缓存分支 | 是否有时跳过 PlanetWorldCreator | 🔲 |
+| global1/global2 常量值 | 复合键计算中的两个全局常量 | 🔲 |
+| r15+0x30 派生关系 | 坐标系统指针是否由入口 r8 派生 | 🔲 |
+
+### 7.3 已验证的游戏日志证据
+
+**Path B 验证**:
+```
+ReturnAddress = 0x7FF7A380C568 (Path B confirmed)
+```
+
+**MainLandingFlow hook 验证**:
+```
+MainFlowHook #1: ctx[0x12a8] 44.709901,30.476723 -> 0.698,2.269
+```
+
+**坐标修改验证** (cpm_set 40 130):
+```
+cpm_set: lat=40 lon=130
+MainFlowHook: ctx[0x12a8] -> (lon=40×π/180=0.698, lat=130×π/180=2.269)
+着陆在 (40°N, 130°E) 附近 ✓
+```
+
+---
+
+## 8. 关键地址速查
+
+| 名称 | RVA | 说明 |
+|------|-----|------|
+| **主着陆流程** | **0x016BBDE0** | **当前 hook 点** |
+| Landing Orchestrator | 0x017DEC70 | 兜底 hook (已禁用) |
+| Swap Function | 0x01A67830 | 原子交换 0x96 字节 |
+| Direct Landing Path | 0x017C6880 | Branch B 绕过 |
+| Hook Call Site (废弃) | 0x017DF168 | 已被 SFSE 改写, 不可用 |
+| Global Landing Manager | 0x05F43230 | 队列参数在 +0xa08 |
+| BuildLandData | 0x078B030 | tile 数据构建主入口 |
+| GenerateTileData | 0x00789CE0 | 递归生成 tile |
+| CreateNewTile | 0x078A120 | 创建新 tile |
+| TileBuildHelper | 0x0078A5B0 | GenerateTileData 第二路径 |
+| PlanetWorldCreator | 0x007B6360 | 创建/命名 PlanetWorld |
+| BiomeSelector | 0x0077FC20 | 用坐标选择 biome |
+| ResourceSelector | 0x0077F900 | 查找 resource/marker |
+| CoordConverter | 0x0078D370 | 坐标转换 |
+| TileCacheLookup | 0x00AD30A0 | 用网格索引查找 tile 缓存 |
+| Command Table | 0x05EB1050 | 584 条目, stride 0x58 |
+| dispatch | 0x0C8BD7D | Path A/B 选择 |
+| Path Selection | 0x0C8C531 | compileFunction 低字节决定 |
+| LISTENER_NOTIFY | 0x028CCC40 | 事件分发器 |
+| POST_ORCH_TRIGGER | 0x01897ED0 | orchestrator 后触发 |
+| POI Selection | 0x016E7000 | 最近 POI 选择 |
+| ConsoleLog Ptr | 0x061DF7A0 | ConsoleLog** |
+| ConsoleLog::VPrint | 0x01EAA980 | 控制台输出 |
+| Boundary Detection | 0x013FE730 | 玩家 4D 位置检测 |
+
+---
+
+## 9. 构建与部署
+
+### 9.1 项目结构
+
+```
+customlanding/
+├── CMakeLists.txt              # CMake 配置
+├── vcpkg.json                  # vcpkg 依赖
+├── vcpkg-configuration.json
+├── build.bat                   # 构建+部署脚本
+├── .gitignore                  # 忽略 build/, .dll, .obj 等
+├── customlanding开发日志.md     # 本文档
+├── src/
+│   ├── main.cpp                # SFSE 插件入口
+│   ├── Addresses.h             # RVA 地址常量
+│   ├── LandingHook.h           # Hook 声明 + LandingState 结构
+│   ├── LandingHook.cpp         # 主着陆流程 hook + orchestrator 兜底
+│   ├── ConsoleCommands.h       # 命令声明
+│   └── ConsoleCommands.cpp     # cpm_set/on/off/status 命令
+├── external/
+│   ├── CommonLibSF/            # junction → continuousplanet/external/CommonLibSF
+│   └── spdlog/                 # spdlog 源码 (v1.14.1)
+└── build/                      # 编译输出 (gitignore)
+```
+
+### 9.2 构建命令
+
+```bat
+call "D:\Visual Studio\VC\Auxiliary\Build\vcvars64.bat"
+cmake -B build -S . -G "Ninja Multi-Config"
+cmake --build build --config Release
+copy build\Release\customlanding.dll Data\SFSE\Plugins\
+```
+
+### 9.3 部署
+
+- 目标: `Data\SFSE\Plugins\customlanding.dll`
+- 需游戏重启加载
+- 通过 `sfse_loader.exe` 启动游戏
+
+### 9.4 控制台命令
+
+| 命令 | 功能 | 示例 |
+|------|------|------|
+| `cpm_set <lat> <lon>` | 设置目标经纬度 (度) 并启用 | `cpm_set 40 130` |
+| `cpm_on` | 启用覆盖 | |
+| `cpm_off` | 禁用覆盖 | |
+| `cpm_status` | 显示当前状态 (经纬度, 调用次数) | |
+
+### 9.5 版本管理
+
+```bash
+cd D:\steam\steamapps\common\Starfield\customlanding
+git add src/ customlanding开发日志.md CMakeLists.txt
+git commit -m "描述改动"
+git log --oneline
+```
+
+### 9.6 构建注意事项
+
+1. **编译器**: 必须用 MSVC (vcvars64.bat), MinGW 有兼容问题
+2. **环境变量**: vcvars64.bat 设置后在同一命令行继续构建
+3. **CMake**: 需 3.30+ (VS2026 内置 4.2.3)
+4. **INCLUDE/LIB**: VS2026 的 vcvars64.bat 可能有 bug (不设置环境变量), 需手动设置:
+   ```bat
+   set INCLUDE=D:\Visual Studio\VC\Tools\MSVC\14.50.35717\include;C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\ucrt;...
+   ```
+5. **PCH**: 不用 `/FI`, 在源文件中直接 `#include "SFSE/Impl/PCH.h"`
+6. **中文编码**: 添加 `/utf-8` 编译选项
+
+---
+
+## 10. 坐标系统详解 (本 Session 验证)
+
+### 10.1 `[rcx+0x12a8]` 格式
+
+通过运行时日志确认:
+
+| 测试 | pos[0] (经度) | pos[1] (纬度) | 说明 |
+|------|-------------|-------------|------|
+| 原始值 (New Atlantis) | 44.709901 | 30.476723 | 游戏坐标系单位 |
+| `cpm_set 40 130` 写入 | 0.698 | 2.269 | `40×π/180`, `130×π/180` |
+| 实际着陆效果 | ~40°N | ~130°E | 用户确认位置正确 |
+
+**关键发现**:
+- `[rcx+0x12a8]` 存储的是 **游戏坐标系单位**, 不是度也不是弧度
+- 用户的"度"通过 `× π/180` 缩放后匹配游戏坐标系
+- 原始值 44.709901 经缩放 `× 180/π ≈ 2561°` — 但这不是真实经纬度, 而是投影坐标
+- 格式顺序为 **`[经度, 纬度]`** (与 continuousplanet 的 `[lat, lon]` 假设相反)
+
+### 10.2 写入方式
+
+```cpp
+// 已验证:
+constexpr double DEG_TO_RAD = 3.14159265358979323846 / 180.0;
+pos[0] = target_lon_deg * DEG_TO_RAD;  // 经度 → 游戏单位
+pos[1] = target_lat_deg * DEG_TO_RAD;  // 纬度 → 游戏单位
+```
+
+### 10.3 主着陆流程 (0x016BBDE0) 数据流
+
+```
+rcx = context 对象
+  │
+  ├── [rcx+0x1290] flags1
+  ├── [rcx+0x1294] landing_target_id
+  ├── [rcx+0x12a8] pos16 = [经度, 纬度]  ← HOOK 修改这里
+  ├── [rcx+0x12b8] flags
+  │
+  ├── vmovups [rbp-0x78], [r14+0x12a8]    ; 拷贝到栈
+  ├── lea r8, [rbp-0x78]                   ; 传给 orchestrator
+  ├── call ORCHESTRATOR                    ; tile 生成 + swap
+  │
+  └── 着陆后处理:
+        ├── [rbp+0xc8]==0 → 正常事件分发
+        └── [rbp+0xc8]!=0 → 替代路径 (0x14215f4d0)
+```
+
+---
+
+## 11. 已废弃的命令与方案
+
+### 11.1 无效的控制台命令 (零售版本)
+
+以下命令在零售版本中无效, 是开发版本 stub:
+
+| 命令 | 说明 |
+|------|------|
+| `lop` | 无效果 |
+| `LandOnPlanetMarker` | 无效果 |
+| `lopb` | 无效果 |
+| `settestplanetandbiome` | 无效果 |
+| `poc 0 0` | 导致崩溃 (无效 cell 坐标) |
+
+### 11.2 awpb 命令的限制
+
+`awpb` (AddWorldSpaceToPlanetBiome, handler 0x00C7B880, 5参数: planet, worldspace, biome, lat, lon):
+- 只关联 overlay template 与 planet biome
+- 不创建新 tile worldspace
+- lat/lon 参数决定 biome lookup, 不是着陆位置
+- 不能用于边界穿越 tile 加载
+
+### 11.3 星图限制
+
+- Starfield 每次着陆只生成一个行星表面 tile (≈3km×3km)
+- 相邻 tile 在着陆触发前不存在
+- 星图不允许选择离当前位置过近的着陆点, 阻止直接 tile 邻接测试
+
+---
+
+## 附录 A: continuousplanet 参考实现
+
+continuousplanet 项目是用户已有的 SFSE 插件骨架, 作为 customlanding 的参考。
+
+**已验证差异**:
+- `OrchestratorFn` 第二参数标注 `body_index` 是错误的 — 实际是 `landing_target_id`
+- `double lat_lon[2] = { DegToRad(lat), DegToRad(lon) }` 的 **[lat, lon] 顺序是错的** — 实际为 `[lon, lat]`
+- continuousplanet hook 在 orchestrator 层级, 不够覆盖完整着陆流程
+
+**可用资产**:
+- CommonLibSF 框架: `continuousplanet/external/CommonLibSF/`
+- spdlog 日志库: `continuousplanet/external/spdlog/`
+- SFSE 源码参考: `src/sfse_source/sfse-0.2.21/`
