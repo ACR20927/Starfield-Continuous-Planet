@@ -657,10 +657,17 @@ rcx = context 对象
 
 **对 cpm_set 的影响**: `cpm_set` 每次降落到不同的自定义坐标, tile 需要新生成, 必然走 `StarMapMenu_SelectedLandingSite` 路径触发完整着陆动画。要跳过动画, 需要先确保 tile 已存在 (通过编排器生成), 然后调用 `PlayerFastTravel::Event` 或 `BGSPlanet::Manager::MoveToNode` 将玩家直接放置到坐标 [未验证]。
 
+**Fast Travel 路径关键函数 (从 CommonLibSF VTABLE ID 定位)**:
+- `PlayerFastTravel::Event::GetEventSource` — REL::ID(153668), 触发快速旅行事件
+- `BGSPlanet::Manager::MoveToNode` — REL::ID(380696), 直接移动玩家到行星表面节点
+- `BGSPlanet::Manager::ShiftToTask` — REL::ID(380698)
+- 这些函数的实际 RVA 需要版本数据库 (`versionlib-1-16-244-0.bin`) 才能解析, 当前不可用 [未验证]
+
 **其他有关事件**:
 - `ShipHud_Land` — 从飞船驾驶舱触发的着陆 UI 事件
 - `ExtraForcedLandingMarker` (kForcedLandingMarker, 0xA0) — 标记强制着陆点的附加数据
 - `HighProcessData::FADE_STATE::kTeleportIn/Out` — 传送时的淡入/淡出状态
+- `FlightLandingHandler`, `SpaceshipLandingFinishedHandler` — 着陆阶段处理函数 (仅 RTTI ID, 无实现)
 
 ### 11.3 本地存在的动画相关资源
 
